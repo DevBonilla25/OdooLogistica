@@ -1,9 +1,13 @@
+import base64
+import binascii
 from collections import defaultdict
+from uuid import UUID
 
 from markupsafe import Markup
+from psycopg2.errors import UniqueViolation
 
 from odoo import api, fields, models, _
-from odoo.exceptions import UserError, ValidationError
+from odoo.exceptions import AccessError, UserError, ValidationError
 
 
 class FleetVehicleSystem(models.Model):
@@ -26,6 +30,145 @@ class FleetVehicleMaintenanceOrder(models.Model):
     _description = "Orden de mantenimiento vehicular"
     _inherit = ["mail.thread", "mail.activity.mixin"]
     _order = "request_date desc, id desc"
+
+    mobile_report_uuid = fields.Char(copy=False, readonly=True)
+    _mobile_report_uuid_unique = models.Constraint(
+        "UNIQUE(mobile_report_uuid)", "El identificador del reporte ya existe."
+    )
+
+    @api.model
+    def list_mobile_orders(self, employee_id, before_id=None):
+        if not self.env.user.has_group("fleet_vehicle_maintenance_order.group_mobile_report"):
+            raise AccessError(_("No tiene permiso para consultar reportes moviles."))
+        if type(employee_id) is not int or employee_id < 1:
+            raise ValidationError(_("Empleado invalido."))
+        if before_id is not None and (type(before_id) is not int or before_id < 1):
+            raise ValidationError(_("Cursor invalido."))
+
+        employee = self.env["hr.employee"].sudo().browse(employee_id).exists()
+        if (not employee or not employee.active or employee.company_id.id not in self.env.companies.ids
+                or not employee.work_contact_id):
+            raise AccessError(_("Empleado no autorizado."))
+
+        domain = [
+            ("company_id", "=", employee.company_id.id),
+            ("reporter_id", "=", employee.work_contact_id.id),
+            ("mobile_report_uuid", "!=", False),
+        ]
+        if before_id is not None:
+            domain.append(("id", "<", before_id))
+        orders = self.sudo().search(domain, order="id desc", limit=21)
+        return {
+            "orders": [{
+                "id": order.id,
+                "folio": order.name,
+                "state": order.state,
+                "request_date": fields.Datetime.to_string(order.request_date),
+                "plate": order.vehicle_id.license_plate or "",
+                "description": order.problem_description,
+                "systems": [
+                    {"id": system.id, "name": system.name}
+                    for system in order.system_ids
+                ],
+            } for order in orders[:20]],
+            "next_before_id": orders[19].id if len(orders) > 20 else None,
+        }
+
+    @api.model
+    def submit_mobile_report(self, employee_id, vehicle_id, report_uuid, description, odometer, photos, system_ids=None):
+        if not self.env.user.has_group("fleet_vehicle_maintenance_order.group_mobile_report"):
+            raise AccessError(_("No tiene permiso para registrar reportes moviles."))
+        if any(type(value) is not int or value < 1 for value in (employee_id, vehicle_id)):
+            raise ValidationError(_("Empleado o vehiculo invalido."))
+        try:
+            report_uuid = str(UUID(report_uuid))
+        except (ValueError, TypeError, AttributeError):
+            raise ValidationError(_("Identificador de reporte invalido.")) from None
+
+        # Restrict elevated reads to the integration user's allowed companies.
+        company_ids = self.env.companies.ids
+        employee = self.env["hr.employee"].sudo().browse(employee_id).exists()
+        if not employee or employee.company_id.id not in company_ids or not employee.work_contact_id:
+            raise AccessError(_("Empleado no autorizado."))
+        reporter = employee.work_contact_id
+        orders = self.sudo()
+
+        def existing_result():
+            order = orders.search([("mobile_report_uuid", "=", report_uuid)], limit=1)
+            if order:
+                if (order.reporter_id != reporter or order.vehicle_id.id != vehicle_id
+                        or order.company_id.id not in company_ids):
+                    raise AccessError(_("Reporte no autorizado."))
+                return {"id": order.id, "folio": order.name, "state": order.state}
+            return None
+
+        existing = existing_result()
+        if existing:
+            return existing
+
+        vehicle = self.env["fleet.vehicle"].sudo().browse(vehicle_id).exists()
+        if (not employee.active or not vehicle or not vehicle.active
+                or vehicle.company_id != employee.company_id or vehicle.driver_id != reporter):
+            raise AccessError(_("El vehiculo ya no esta asignado al chofer."))
+        supervisor = vehicle.manager_id
+        if not supervisor.active or supervisor.share or vehicle.company_id not in supervisor.company_ids:
+            raise ValidationError(_("Configure un responsable interno para el vehiculo."))
+        if not isinstance(description, str) or not description.strip() or len(description) > 5000:
+            raise ValidationError(_("Ingrese una descripcion de hasta 5000 caracteres."))
+        if type(odometer) not in (int, float) or not 0 <= odometer <= 1e9:
+            raise ValidationError(_("Kilometraje invalido."))
+        if not isinstance(photos, list) or len(photos) > 3:
+            raise ValidationError(_("Adjunte hasta tres fotos."))
+
+        if system_ids is None:
+            system_ids = []
+        if not isinstance(system_ids, list) or any(type(value) is not int or value < 1 for value in system_ids):
+            raise ValidationError(_("Sistemas afectados invalidos."))
+        systems = self.env["fleet.vehicle.system"].search([
+            ("id", "in", system_ids), ("active", "=", True),
+        ])
+        if set(systems.ids) != set(system_ids):
+            raise ValidationError(_("Uno o mas sistemas afectados no estan activos o no existen."))
+
+        attachments = []
+        for index, photo in enumerate(photos, start=1):
+            if not isinstance(photo, str) or len(photo) > 4 * 1024 * 1024:
+                raise ValidationError(_("Foto invalida o demasiado grande."))
+            try:
+                content = base64.b64decode(photo, validate=True)
+            except (ValueError, binascii.Error):
+                raise ValidationError(_("Foto invalida.")) from None
+            if content.startswith(b"\xff\xd8\xff"):
+                extension = "jpg"
+            elif content.startswith(b"\x89PNG\r\n\x1a\n"):
+                extension = "png"
+            else:
+                raise ValidationError(_("Solo se permiten fotos JPEG o PNG."))
+            attachments.append({"name": f"foto-{index}.{extension}", "datas": photo})
+
+        try:
+            with self.env.cr.savepoint():
+                order = orders.with_company(vehicle.company_id).create({
+                    "vehicle_id": vehicle.id,
+                    "reporter_id": reporter.id,
+                    "responsible_id": supervisor.id,
+                    "problem_description": description.strip(),
+                    "odometer": odometer,
+                    "mobile_report_uuid": report_uuid,
+                    "system_ids": [fields.Command.set(systems.ids)],
+                })
+                if attachments:
+                    self.env["ir.attachment"].sudo().create([
+                        dict(photo, res_model=order._name, res_id=order.id) for photo in attachments
+                    ])
+                order.activity_schedule("mail.mail_activity_data_todo", user_id=supervisor.id,
+                                        summary=_("Revisar reporte de mantenimiento"))
+        except UniqueViolation:
+            existing = existing_result()
+            if existing:
+                return existing
+            raise
+        return {"id": order.id, "folio": order.name, "state": order.state}
 
     name = fields.Char(
         string="Orden",
@@ -111,12 +254,9 @@ class FleetVehicleMaintenanceOrder(models.Model):
         [
             ("reported", "Reportada"),
             ("diagnosis", "En diagnostico"),
-            ("approval", "Pendiente de aprobacion"),
-            ("approved", "Aprobada"),
             ("execution", "En ejecucion"),
             ("parts_pending", "Pendiente de repuestos"),
-            ("finished", "Finalizada"),
-            ("closed", "Cerrada"),
+            ("closed", "Hecho"),
             ("cancelled", "Cancelada"),
         ],
         string="Estado",
@@ -223,21 +363,16 @@ class FleetVehicleMaintenanceOrder(models.Model):
         self.write({"state": state})
 
     def action_to_diagnosis(self):
-        self._set_state("diagnosis")
-
-    def action_to_approval(self):
-        for order in self:
-            if not order.diagnosis:
-                raise UserError(_("Agregue un diagnostico antes de solicitar aprobacion."))
-        self.write({"state": "approval", "diagnosis_date": fields.Datetime.now()})
-
-    def action_approve(self):
-        self.write({"state": "approved", "approval_date": fields.Datetime.now()})
-        for order in self:
-            order._reserve_stock_parts(raise_if_empty=False)
+        if any(order.state != "reported" for order in self):
+            raise UserError(_("Solo puede iniciar el diagnostico de una orden reportada."))
+        self.write({"state": "diagnosis", "diagnosis_date": fields.Datetime.now()})
 
     def action_start_execution(self):
         for order in self:
+            if order.state not in ("diagnosis", "parts_pending"):
+                raise UserError(_("La orden debe estar en diagnostico o pendiente de repuestos."))
+            if not order.diagnosis:
+                raise UserError(_("Agregue un diagnostico antes de iniciar la ejecucion."))
             order._reserve_stock_parts(raise_if_empty=False)
         self.write({"state": "execution", "start_date": fields.Datetime.now()})
 
@@ -246,6 +381,8 @@ class FleetVehicleMaintenanceOrder(models.Model):
 
     def action_finish(self):
         for order in self:
+            if order.state != "execution":
+                raise UserError(_("Solo puede finalizar una orden en ejecucion."))
             pending_purchase_lines = order.part_line_ids.filtered(
                 lambda line: line.source == "purchase"
                 and line.purchase_state != "received"
@@ -264,10 +401,10 @@ class FleetVehicleMaintenanceOrder(models.Model):
                 )
             order._reserve_stock_parts(raise_if_empty=False)
             order._consume_stock_parts(raise_if_empty=False)
-        self.write({"state": "finished", "finish_date": fields.Datetime.now()})
-
-    def action_close(self):
-        self.write({"state": "closed", "close_date": fields.Datetime.now()})
+            if order.part_line_ids.filtered(lambda line: line.stock_move_id.state != "done"):
+                raise UserError(_("Hay repuestos sin consumir. Revise sus movimientos de inventario."))
+        now = fields.Datetime.now()
+        self.write({"state": "closed", "finish_date": now, "close_date": now})
 
     def action_cancel(self):
         for order in self:
@@ -311,8 +448,8 @@ class FleetVehicleMaintenanceOrder(models.Model):
 
     def _consume_stock_parts(self, raise_if_empty=True):
         self.ensure_one()
-        if self.state not in ("approved", "execution", "parts_pending"):
-            raise UserError(_("Solo puede consumir repuestos cuando la orden esta aprobada o en ejecucion."))
+        if self.state not in ("execution", "parts_pending"):
+            raise UserError(_("Solo puede consumir repuestos cuando la orden esta en una etapa habilitada."))
 
         lines = self.part_line_ids.filtered(lambda line: line.stock_move_id.state == "assigned")
         if not lines:
@@ -340,8 +477,8 @@ class FleetVehicleMaintenanceOrder(models.Model):
 
     def _reserve_stock_parts(self, raise_if_empty=True):
         self.ensure_one()
-        if self.state not in ("approved", "execution", "parts_pending"):
-            raise UserError(_("Solo puede reservar repuestos cuando la orden esta aprobada o en ejecucion."))
+        if self.state not in ("diagnosis", "execution", "parts_pending"):
+            raise UserError(_("Solo puede reservar repuestos cuando la orden esta en una etapa habilitada."))
         lines = self.part_line_ids.filtered(
             lambda line: not line.stock_move_id
             and (line.source == "stock" or (line.source == "purchase" and line.purchase_state == "received"))
@@ -385,9 +522,9 @@ class FleetVehicleMaintenanceOrder(models.Model):
 
     def _create_parts_rfq(self):
         self.ensure_one()
-        if self.state not in ("approval", "approved", "execution", "parts_pending"):
+        if self.state not in ("diagnosis", "execution", "parts_pending"):
             raise UserError(
-                _("Solo puede crear RFQ desde pendiente de aprobacion, aprobada, en ejecucion o pendiente de repuestos.")
+                _("Solo puede crear RFQ en diagnostico, ejecucion o pendiente de repuestos.")
             )
 
         lines = self.part_line_ids.filtered(lambda line: line.source == "purchase" and not line.purchase_order_line_id)

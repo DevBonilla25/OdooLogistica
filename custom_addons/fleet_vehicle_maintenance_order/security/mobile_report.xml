@@ -1,0 +1,5 @@
+<odoo>
+    <record id="group_mobile_report" model="res.groups">
+        <field name="name">Integracion de reportes moviles de flota</field>
+    </record>
+</odoo>
