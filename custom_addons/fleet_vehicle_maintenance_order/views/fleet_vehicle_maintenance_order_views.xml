@@ -40,7 +40,7 @@
         <field name="name">fleet.vehicle.maintenance.order.list</field>
         <field name="model">fleet.vehicle.maintenance.order</field>
         <field name="arch" type="xml">
-            <list string="Ordenes de mantenimiento" decoration-muted="state == 'cancelled'" decoration-success="state == 'closed'" decoration-warning="state in ('approval', 'parts_pending')">
+            <list string="Ordenes de mantenimiento" decoration-muted="state == 'cancelled'" decoration-success="state == 'closed'" decoration-warning="state == 'parts_pending'">
                 <field name="name"/>
                 <field name="request_date"/>
                 <field name="vehicle_id"/>
@@ -51,7 +51,7 @@
                 <field name="stock_move_count"/>
                 <field name="purchase_order_count"/>
                 <field name="total_cost" widget="monetary"/>
-                <field name="state" widget="badge" decoration-info="state in ('reported', 'diagnosis')" decoration-warning="state in ('approval', 'parts_pending')" decoration-success="state in ('finished', 'closed')" decoration-danger="state == 'cancelled'"/>
+                <field name="state" widget="badge" decoration-info="state in ('reported', 'diagnosis')" decoration-warning="state == 'parts_pending'" decoration-success="state == 'closed'" decoration-danger="state == 'cancelled'"/>
             </list>
         </field>
     </record>
@@ -67,9 +67,8 @@
                 <field name="responsible_id"/>
                 <field name="system_ids"/>
                 <filter string="Abiertas" name="open" domain="[('state', 'not in', ('closed', 'cancelled'))]"/>
-                <filter string="Pendiente de aprobacion" name="pending_approval" domain="[('state', '=', 'approval')]"/>
                 <filter string="Pendiente de repuestos" name="waiting_parts" domain="[('state', '=', 'parts_pending')]"/>
-                <filter string="Cerradas" name="closed" domain="[('state', '=', 'closed')]"/>
+                <filter string="Hechas" name="closed" domain="[('state', '=', 'closed')]"/>
                 <filter string="Canceladas" name="cancelled" domain="[('state', '=', 'cancelled')]"/>
                 <separator/>
                 <filter string="Vehiculo" name="group_vehicle" context="{'group_by': 'vehicle_id'}"/>
@@ -87,17 +86,14 @@
             <form string="Orden de mantenimiento">
                 <header>
                     <button name="action_to_diagnosis" string="Iniciar diagnostico" type="object" class="btn-primary" invisible="state != 'reported'"/>
-                    <button name="action_to_approval" string="Solicitar aprobacion" type="object" class="btn-primary" invisible="state != 'diagnosis'"/>
-                    <button name="action_approve" string="Aprobar" type="object" class="btn-primary" invisible="state != 'approval'"/>
-                    <button name="action_start_execution" string="Iniciar ejecucion" type="object" class="btn-primary" invisible="state not in ('approved', 'parts_pending')"/>
-                    <button name="action_release_stock_reservations" string="Liberar reserva" type="object" invisible="state not in ('approved', 'execution', 'parts_pending')"/>
-                    <button name="action_create_parts_rfq" string="Crear RFQ de repuestos" type="object" class="btn-primary" invisible="state not in ('approval', 'approved', 'execution', 'parts_pending')"/>
-                    <button name="action_parts_pending" string="Pendiente de repuestos" type="object" invisible="state not in ('approved', 'execution')"/>
+                    <button name="action_start_execution" string="Iniciar ejecucion" type="object" class="btn-primary" invisible="state not in ('diagnosis', 'parts_pending')"/>
+                    <button name="action_release_stock_reservations" string="Liberar reserva" type="object" invisible="state not in ('diagnosis', 'execution', 'parts_pending')"/>
+                    <button name="action_create_parts_rfq" string="Crear RFQ de repuestos" type="object" class="btn-primary" invisible="state not in ('diagnosis', 'execution', 'parts_pending')"/>
+                    <button name="action_parts_pending" string="Pendiente de repuestos" type="object" invisible="state not in ('diagnosis', 'execution')"/>
                     <button name="action_finish" string="Finalizar" type="object" class="btn-primary" invisible="state != 'execution'"/>
-                    <button name="action_close" string="Cerrar" type="object" class="btn-primary" invisible="state != 'finished'"/>
                     <button name="action_cancel" string="Cancelar" type="object" invisible="state in ('closed', 'cancelled')"/>
                     <button name="action_reset_to_reported" string="Restablecer a reportada" type="object" invisible="state != 'cancelled'" groups="fleet.fleet_group_manager"/>
-                    <field name="state" widget="statusbar" statusbar_visible="reported,diagnosis,approval,approved,execution,parts_pending,finished,closed"/>
+                    <field name="state" widget="statusbar" statusbar_visible="reported,diagnosis,execution,parts_pending,closed"/>
                 </header>
                 <sheet>
                     <div class="oe_button_box" name="button_box">
@@ -132,10 +128,8 @@
                         </group>
                         <group string="Fechas">
                             <field name="diagnosis_date" readonly="1"/>
-                            <field name="approval_date" readonly="1"/>
                             <field name="start_date" readonly="1"/>
                             <field name="finish_date" readonly="1"/>
-                            <field name="close_date" readonly="1"/>
                         </group>
                     </group>
                     <group string="Problema reportado">

@@ -1,15 +1,17 @@
 {
     "name": "Ordenes de mantenimiento vehicular",
-    "version": "19.0.1.0.0",
+    "version": "19.0.1.1.0",
     "category": "Human Resources/Fleet",
     "summary": "Flujo de ordenes de mantenimiento vehicular para Flota",
     "depends": [
+        "hr",
         "fleet",
         "product",
         "purchase_stock",
         "mail",
     ],
     "data": [
+        "security/mobile_report.xml",
         "security/ir.model.access.csv",
         "data/fleet_vehicle_system_data.xml",
         "data/ir_sequence_data.xml",

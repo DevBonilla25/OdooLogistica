@@ -41,12 +41,9 @@ class FleetVehicleMaintenanceCostReport(models.Model):
         [
             ("reported", "Reportada"),
             ("diagnosis", "En diagnostico"),
-            ("approval", "Pendiente de aprobacion"),
-            ("approved", "Aprobada"),
             ("execution", "En ejecucion"),
             ("parts_pending", "Pendiente de repuestos"),
-            ("finished", "Finalizada"),
-            ("closed", "Cerrada"),
+            ("closed", "Hecho"),
             ("cancelled", "Cancelada"),
         ],
         string="Estado de mantenimiento",
